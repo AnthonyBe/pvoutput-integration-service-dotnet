@@ -1,0 +1,41 @@
+# How the Java behaviour was recovered and verified
+
+## Sources
+
+- **Public source**: [bitbucket.org/pvoutput/pvoutput-integration-service](https://bitbucket.org/pvoutput/pvoutput-integration-service) is at **v1.4.7.1**.
+  It has no Powerwall reader.
+- **Live binary**: the installed `lib/org.pvoutput.integration.jar` is **v1.5.5.2** (March 2021). Its changelog adds Powerwall
+  support (1.5.0), v7–v12 (1.5.1), state of charge (1.5.2) and gateway login (1.5.5.1).
+  `PowerwallLogReader` and `PowerwallLogReader$PowerwallFileWriter` were read with the JDK's own `javap -c -p`.
+- **Live logs**: `pvoutput.log*` record every `addbatchstatus` request, and `PW0-*.log` record every gateway reading.
+  Together they give exact input/output pairs.
+
+## Powerwall reader (from bytecode)
+
+| Behaviour | Detail |
+|---|---|
+| Login | `POST login-url` with JSON `{"username": login-user or "customer", "password": login-pass, ["email": login-email,] "force_sm_off": false}`. Success = an `AuthCookie` cookie. A 401/403 on a read clears the session. |
+| Meter | `direction=in` → `load`, `out` → `solar` |
+| Power | `(int)` of `meter[power or "instant_power"]`. Java `intValue()` truncates toward zero. |
+| Voltage | `meter[voltage]` if configured |
+| Time | `meter.last_communication_time` |
+| v7–v12 | `"meter.field"`, split on `.` and read from the aggregates root |
+| State of charge | `GET soc-url` → `percentage` → `soc-parameter`. Applied after v7–v12, so it overrides them. |
+| File prefix | `PW` + reader index → `PW0-yyyy-MM-dd.log` |
+
+## Controller behaviour (from logs)
+
+| Behaviour | Evidence |
+|---|---|
+| A reading goes to the nearest slot **by whole minutes, seconds ignored** (`:x3`/`:x4` round up) | 22:29:42 → 22:30, 17:47:30 → 17:45, 17:52:30 → 17:50 |
+| The status is sent at the first upload cycle (every 60 s) after the reading | upload at 22:29:48 for a 22:29:42 reading |
+| The 00:00 slot is never sent; nothing is sent after `endtime` | no `,00:00,` upload on any day; "Output stop at 1435 minutes" |
+| A connection error retries every minute | `Connect to pvoutput.org:80 timed out`, then resent at +1 min |
+| Wire format | `yyyyMMdd,HH:mm,-1,-1,-1.0,<int power>,<temp 0.0>,<volt 0.0>,<v7..v12 0.###>` for consumption |
+
+## Verification
+
+`ParityTests.Optional_full_log_parity` replays PW0 reading files through the new code and compares the result with what the
+Java service uploaded. Set `PVOUTPUT_PARITY_DIR` to a folder containing `PVOutput/logs/pvoutput.log` and `PVOutput_Logs/PW0-*.log`.
+For October–November 2025 and November–December 2026, **4,218 of 4,218** comparable uploads matched byte-for-byte, and
+no extra slots were produced. (Slots whose source reading wasn't in the copied files were excluded.)

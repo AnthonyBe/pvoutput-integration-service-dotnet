@@ -1,0 +1,109 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Microsoft.Extensions.Options;
+using PvOutput.Core.Config;
+using PvOutput.Core.Powerwall;
+using PvOutput.Core.Storage;
+using PvOutput.Core.Upload;
+using PvOutput.Service;
+
+// ---- Command line ---------------------------------------------------------------------------
+//   PVOutputService.exe                          run (as a Windows service, or in a console for testing)
+//   PVOutputService.exe --config <file>          use a config file other than pvoutput.json next to the exe
+//   PVOutputService.exe import-ini <conf dir> [out.json]   convert the Java pvoutput.ini + powerwall.ini
+//   PVOutputService.exe validate                 check the config and exit
+//   PVOutputService.exe test                     one gateway read + PVOutput getsystem check, uploads nothing
+var configPath = ArgValue(args, "--config") ?? Environment.GetEnvironmentVariable("PVOUTPUT_CONFIG")
+                 ?? Path.Combine(AppContext.BaseDirectory, "pvoutput.json");
+var command = args.FirstOrDefault(a => !a.StartsWith("--") && a != ArgValue(args, "--config"))?.ToLowerInvariant();
+
+if (command == "import-ini") return ImportIni(args, configPath);
+
+var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { Args = [], ContentRootPath = AppContext.BaseDirectory });
+builder.Configuration.Sources.Clear();
+builder.Configuration
+    .AddJsonFile(configPath, optional: false, reloadOnChange: false)
+    // e.g. PVOUTPUT_PvOutput__ApiKey / PVOUTPUT_Powerwall__LoginPassword keep secrets out of the file
+    .AddEnvironmentVariables("PVOUTPUT_");
+
+builder.Services.AddWindowsService(o => o.ServiceName = "PVOutputService");
+builder.Services.Configure<ServiceOptions>(builder.Configuration);
+
+var settings = builder.Configuration.Get<ServiceOptions>() ?? new ServiceOptions();
+builder.Logging.ClearProviders();
+builder.Logging.AddSimpleConsole(o => { o.SingleLine = true; o.TimestampFormat = "yyyy-MM-dd HH:mm:ss "; });
+builder.Logging.AddProvider(new RollingFileLoggerProvider(Path.Combine(settings.LogDirectory, "service-logs"), keepDays: 30));
+if (OperatingSystem.IsWindows())
+    AddWindowsEventLog(builder.Logging);
+
+var errors = settings.Validate().ToList();
+if (errors.Count > 0)
+{
+    Console.Error.WriteLine($"Configuration errors in {configPath}:");
+    errors.ForEach(e => Console.Error.WriteLine("  - " + e));
+    return 2;
+}
+if (command == "validate") { Console.WriteLine($"{configPath} is valid."); return 0; }
+
+builder.Services.AddSingleton(settings);
+builder.Services.AddSingleton(settings.ResolveTimeZone());
+builder.Services.AddSingleton<IPvOutputApi>(new PvOutputClient(
+    new HttpClient(new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(15) }) { Timeout = TimeSpan.FromSeconds(30) },
+    settings.PvOutput));
+builder.Services.AddSingleton<IPowerwallSource>(sp => new PowerwallClient(settings.Powerwall, sp.GetRequiredService<ILoggerFactory>().CreateLogger("Powerwall")));
+builder.Services.AddSingleton(new ReadingLog(settings.LogDirectory, settings.Powerwall.LogFilePrefix));
+builder.Services.AddSingleton(sp => new StatusUploader(
+    sp.GetRequiredService<IPvOutputApi>(),
+    new SentLog(Path.Combine(settings.LogDirectory, "status.log"), DateTime.Now.AddDays(-settings.PvOutput.MaxHistoryDays)),
+    new Slotting(settings.PvOutput.StatusIntervalMinutes, settings.Powerwall.PollSeconds, TimeOnly.Parse(settings.PvOutput.EndTime)),
+    new StatusFormatter(settings.Powerwall.Direction, settings.PvOutput.UploadTemperature, settings.PvOutput.UploadVoltage),
+    settings.PvOutput,
+    sp.GetRequiredService<ILoggerFactory>().CreateLogger("Upload")));
+
+if (command == "test")
+{
+    using var host = builder.Build();
+    return await SelfTest.RunAsync(host.Services);
+}
+
+builder.Services.AddHostedService<PvOutputWorker>();
+await builder.Build().RunAsync();
+return 0;
+
+[System.Runtime.Versioning.SupportedOSPlatform("windows")]
+static void AddWindowsEventLog(ILoggingBuilder logging) =>
+    logging.AddEventLog(new Microsoft.Extensions.Logging.EventLog.EventLogSettings { SourceName = "PVOutputService" })
+           .AddFilter<Microsoft.Extensions.Logging.EventLog.EventLogLoggerProvider>(l => l >= LogLevel.Warning);
+
+static string? ArgValue(string[] a, string name) { var i = Array.IndexOf(a, name); return i >= 0 && i + 1 < a.Length ? a[i + 1] : null; }
+
+static int ImportIni(string[] args, string defaultOut)
+{
+    var rest = args.SkipWhile(a => !a.Equals("import-ini", StringComparison.OrdinalIgnoreCase)).Skip(1).ToArray();
+    if (rest.Length == 0) { Console.Error.WriteLine("Usage: PVOutputService.exe import-ini \"C:\\Program Files (x86)\\PVOutput\\conf\" [pvoutput.json]"); return 1; }
+    var outPath = rest.Length > 1 ? rest[1] : defaultOut;
+    if (File.Exists(outPath)) { Console.Error.WriteLine($"{outPath} already exists; delete it or pass another output path."); return 1; }
+
+    var notes = new List<string>();
+    var options = IniImporter.Import(rest[0], notes);
+    var json = JsonSerializer.Serialize(options, new JsonSerializerOptions
+    {
+        WriteIndented = true,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        Converters = { new JsonStringEnumConverter() },
+    });
+    File.WriteAllText(outPath, json);
+    Console.WriteLine($"Wrote {outPath}");
+    notes.ForEach(n => Console.WriteLine("  note: " + n));
+
+    var javaStatus = Path.GetFullPath(Path.Combine(rest[0], "..", "logs", "status.log"));
+    var ourStatus = Path.Combine(options.LogDirectory, "status.log");
+    if (File.Exists(javaStatus) && !File.Exists(ourStatus))
+    {
+        Directory.CreateDirectory(options.LogDirectory);
+        File.Copy(javaStatus, ourStatus);
+        Console.WriteLine($"Copied {javaStatus} -> {ourStatus} so already-sent statuses aren't uploaded again.");
+    }
+    foreach (var e in options.Validate()) Console.WriteLine("  check: " + e);
+    return 0;
+}
