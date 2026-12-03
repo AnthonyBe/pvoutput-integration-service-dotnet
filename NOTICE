@@ -1,0 +1,10 @@
+PVOutput Integration Service (.NET)
+Copyright 2026 Anthony Bennett
+
+This product is a port of the PVOutput Integration Service
+(https://bitbucket.org/pvoutput/pvoutput-integration-service),
+Copyright 2011 http://pvoutput.org, licensed under the Apache License, Version 2.0.
+
+The Powerwall reader was reimplemented from the behaviour of the published
+v1.5.5.x binary (org.pvoutput.integration.jar), whose source is not in the
+public repository. No original source or bytecode is included here.
