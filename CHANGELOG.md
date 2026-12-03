@@ -1,5 +1,24 @@
 # Changelog
 
+## 2.0.1 — 2026-12-03
+
+Fixes from the CodeRabbit review of 2.0.0.
+
+- **Security:** the gateway certificate is pinned (`Powerwall.CertificateThumbprint`) instead of trusting any certificate.
+  `import-ini` pins it automatically, and the new `pin-cert` command shows the thumbprint. `AllowSelfSignedCertificate`
+  now defaults to `false`.
+  If you configured 2.0.0 by hand, run `PVOutputService.exe pin-cert` and add the thumbprint before upgrading.
+- **Security:** `PvOutput.ServiceUrl` and every gateway URL must be `https://`, so the API key and gateway password are
+  never sent in cleartext. Plain `http://` is allowed only for localhost.
+- **Fix:** `install-service.ps1` failed on Windows PowerShell 5.1, the default `powershell.exe`.
+- **Fix:** a timeout reading the battery state of charge no longer throws away that poll's reading.
+- **Fix:** with polling faster than the status interval, a slot is held until 3 minutes after its time, so the last
+  reading belonging to it isn't missed.
+- **Fix:** `import-ini` decodes Java `.properties` escapes (for example `\\` in a password) and continuation lines.
+- **Fix:** `status.log` is pruned atomically, and a slot is recorded as sent only after it is written to disk.
+- **Fix:** the log file honours `Logging.LogLevel` from `pvoutput.json`.
+- **Docs:** the rollback steps now copy `status.log` back to the Java service, so it doesn't re-upload.
+
 ## 2.0.0 — 2026-12-03
 
 First release of the .NET port. Replaces the Java service (v1.5.5.2) for Tesla Powerwall users.

@@ -89,6 +89,35 @@ public class SentLogTests
     }
 
     [Fact]
+    public void Pruning_leaves_no_temp_file_behind()
+    {
+        using var dir = new TempDir();
+        var path = Path.Combine(dir.Path, "status.log");
+        File.WriteAllLines(path, ["20261203102000,0,1"]);
+        _ = new SentLog(path, DateTime.MinValue);
+        Assert.Equal(["status.log"], Directory.GetFiles(dir.Path).Select(Path.GetFileName));
+    }
+
+    [Fact]
+    public void Failed_write_is_not_recorded_and_is_retried()
+    {
+        using var dir = new TempDir();
+        var blocker = Path.Combine(dir.Path, "blocked");
+        File.WriteAllText(blocker, "a file where the ledger's folder should be");
+        var path = Path.Combine(blocker, "status.log");
+        var log = new SentLog(path, DateTime.MinValue);
+        var slot = new DateTime(2026, 12, 3, 10, 5, 0);
+
+        Assert.ThrowsAny<IOException>(() => log.MarkSent(slot));
+        Assert.False(log.Contains(slot));            // not claimed as sent...
+
+        File.Delete(blocker);
+        log.MarkSent(slot);                          // ...so the next attempt really writes it
+        Assert.True(log.Contains(slot));
+        Assert.Single(File.ReadAllLines(path));
+    }
+
+    [Fact]
     public void Missing_file_is_created_on_first_send()
     {
         using var dir = new TempDir();
@@ -142,8 +171,11 @@ public class SlottingTests
     {
         var fast = new Slotting(5, 60, new TimeOnly(23, 55));
         var slot = DateTime.Parse("2026-12-03 22:30");
-        Assert.False(fast.IsReady(slot, slot.AddMinutes(2)));
-        Assert.True(fast.IsReady(slot, slot.AddMinutes(2.5)));
+        // A 10:02:50 reading still belongs to the 10:00 slot (whole-minute rounding), so wait for 10:03:00.
+        Assert.False(fast.IsReady(slot, slot.AddMinutes(2.5)));
+        Assert.False(fast.IsReady(slot, slot.AddMinutes(3).AddSeconds(-1)));
+        Assert.True(fast.IsReady(slot, slot.AddMinutes(3)));
+        Assert.Equal(fast.SlotFor(slot.AddMinutes(3)), slot.AddMinutes(5)); // ... which is exactly when readings move on
     }
 }
 

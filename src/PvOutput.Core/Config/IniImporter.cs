@@ -44,7 +44,7 @@ public static class IniImporter
         }
         w.LoginUrl = Get(pw, "login-url");
         w.LoginUser = Get(pw, "login-user") ?? w.LoginUser;
-        w.LoginPassword = Get(pw, "login-pass");
+        w.LoginPassword = GetExact(pw, "login-pass");
         w.LoginEmail = Get(pw, "login-email");
         w.PollSeconds = Int(pw, "poll") ?? w.PollSeconds;
         var direction = Get(pw, "direction") ?? Get(main, "direction");
@@ -64,22 +64,69 @@ public static class IniImporter
         return o;
     }
 
-    /// <summary>Minimal java.util.Properties reader: '#'/'!' comments, '=' or ':' separators, trimmed values.</summary>
+    /// <summary>
+    /// java.util.Properties.load semantics: '#'/'!' comment lines, backslash line continuations, the key ends at the
+    /// first unescaped '=', ':' or whitespace, and escapes (\t \n \r \f \uXXXX, \x → x) are decoded in keys and values.
+    /// So "login-pass=pw\\x" yields the password pw\x, exactly as the Java service read it.
+    /// </summary>
     public static Dictionary<string, string> ReadProperties(string path)
     {
         var d = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var raw in File.ReadLines(path))
+        foreach (var line in LogicalLines(File.ReadLines(path)))
         {
-            var line = raw.Trim();
-            if (line.Length == 0 || line[0] is '#' or '!') continue;
-            var i = line.IndexOfAny(['=', ':']);
-            if (i <= 0) continue;
-            d[line[..i].Trim()] = line[(i + 1)..].Trim();
+            var i = 0;
+            var key = new System.Text.StringBuilder();
+            while (i < line.Length && line[i] is not ('=' or ':' or ' ' or '\t' or '\f'))
+                i = Unescape(line, i, key);
+            while (i < line.Length && line[i] is ' ' or '\t' or '\f') i++;
+            if (i < line.Length && line[i] is '=' or ':') i++;
+            while (i < line.Length && line[i] is ' ' or '\t' or '\f') i++;
+            var value = new System.Text.StringBuilder();
+            while (i < line.Length) i = Unescape(line, i, value);
+            if (key.Length > 0) d[key.ToString()] = value.ToString(); // Java keeps trailing whitespace too
         }
         return d;
     }
 
-    private static string? Get(Dictionary<string, string> d, string k) => d.TryGetValue(k, out var v) && v.Length > 0 ? v : null;
+    /// <summary>Joins continuation lines (odd number of trailing backslashes) and drops blanks and comments.</summary>
+    private static IEnumerable<string> LogicalLines(IEnumerable<string> raw)
+    {
+        System.Text.StringBuilder? pending = null;
+        foreach (var r in raw)
+        {
+            var line = r.TrimStart(' ', '\t', '\f');
+            if (pending is null && (line.Length == 0 || line[0] is '#' or '!')) continue;
+            var trailing = line.Length - line.TrimEnd('\\').Length;
+            var continues = trailing % 2 == 1;
+            (pending ??= new()).Append(continues ? line[..^1] : line);
+            if (continues) continue;
+            yield return pending.ToString();
+            pending = null;
+        }
+        if (pending is not null) yield return pending.ToString();
+    }
+
+    /// <summary>Appends the (possibly escaped) character at s[i] and returns the next index.</summary>
+    private static int Unescape(string s, int i, System.Text.StringBuilder sb)
+    {
+        if (s[i] != '\\' || i + 1 >= s.Length) { sb.Append(s[i]); return i + 1; }
+        var c = s[i + 1];
+        switch (c)
+        {
+            case 't': sb.Append('\t'); return i + 2;
+            case 'n': sb.Append('\n'); return i + 2;
+            case 'r': sb.Append('\r'); return i + 2;
+            case 'f': sb.Append('\f'); return i + 2;
+            case 'u' when i + 6 <= s.Length && int.TryParse(s.AsSpan(i + 2, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var code):
+                sb.Append((char)code); return i + 6;
+            default: sb.Append(c); return i + 2;
+        }
+    }
+
+    private static string? Get(Dictionary<string, string> d, string k) => d.TryGetValue(k, out var v) && v.Trim().Length > 0 ? v.Trim() : null;
+
+    /// <summary>Exact value, whitespace included — for secrets, where Java sent the value as written.</summary>
+    private static string? GetExact(Dictionary<string, string> d, string k) => d.TryGetValue(k, out var v) && v.Length > 0 ? v : null;
     private static int? Int(Dictionary<string, string> d, string k) => Get(d, k) is { } v && int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) ? n : null;
     private static bool? Bool(Dictionary<string, string> d, string k) => Get(d, k) is { } v && bool.TryParse(v, out var b) ? b : null;
 }

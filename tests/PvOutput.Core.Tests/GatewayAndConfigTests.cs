@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Security;
+using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
 using PvOutput.Core.Config;
@@ -15,6 +16,7 @@ public class PowerwallClientTests
         public string? LoginBody;
         public Queue<HttpStatusCode> AggregateCodes { get; } = new();
         public bool LoginSetsCookie = true;
+        public bool SoeTimesOut;
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage r, CancellationToken ct)
         {
@@ -32,6 +34,7 @@ public class PowerwallClientTests
                 var code = AggregateCodes.Count > 0 ? AggregateCodes.Dequeue() : HttpStatusCode.OK;
                 return new HttpResponseMessage(code) { Content = new StringContent("""{"load":{"instant_power":1}}""") };
             }
+            if (SoeTimesOut) throw new TaskCanceledException("The request was canceled due to the configured HttpClient.Timeout");
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"percentage":50}""") };
         }
     }
@@ -59,6 +62,24 @@ public class PowerwallClientTests
         Assert.Equal("pw\"x", login.GetProperty("password").GetString());
         Assert.False(login.GetProperty("force_sm_off").GetBoolean());
         Assert.False(login.TryGetProperty("email", out _));
+    }
+
+    [Fact]
+    public async Task State_of_charge_timeout_keeps_the_aggregates()
+    {
+        using var c = new PowerwallClient(Options(), NullLogger.Instance, new Gateway { SoeTimesOut = true });
+        var (agg, soe) = await c.FetchAsync(default);
+        Assert.Contains("instant_power", agg);
+        Assert.Null(soe);
+    }
+
+    [Fact]
+    public async Task Shutdown_during_state_of_charge_read_is_not_swallowed()
+    {
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        using var c = new PowerwallClient(Options(), NullLogger.Instance, new Gateway { SoeTimesOut = true });
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => c.FetchAsync(cts.Token));
     }
 
     [Fact]
@@ -95,6 +116,33 @@ public class PowerwallClientTests
         var (_, soe) = await c.FetchAsync(default);
         Assert.Null(soe);
         Assert.Equal(["GET /api/meters/aggregates"], gw.Requests);
+    }
+
+    private static X509Certificate2 SelfSigned(string cn)
+    {
+        using var key = System.Security.Cryptography.RSA.Create(2048);
+        var req = new CertificateRequest($"CN={cn}", key, System.Security.Cryptography.HashAlgorithmName.SHA256, System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+        return req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(1));
+    }
+
+    [Fact]
+    public void Default_does_not_trust_a_self_signed_gateway()
+    {
+        using var cert = SelfSigned("gateway");
+        Assert.False(PowerwallClient.ValidateCertificate(new PowerwallOptions(), cert, SslPolicyErrors.RemoteCertificateChainErrors));
+    }
+
+    [Fact]
+    public void Pinned_thumbprint_trusts_only_that_certificate()
+    {
+        using var gateway = SelfSigned("gateway");
+        using var impostor = SelfSigned("gateway");
+        var o = new PowerwallOptions { CertificateThumbprint = string.Join(':', gateway.Thumbprint.Chunk(2).Select(c => new string(c))).ToLowerInvariant() };
+
+        Assert.True(PowerwallClient.ValidateCertificate(o, gateway, SslPolicyErrors.RemoteCertificateChainErrors | SslPolicyErrors.RemoteCertificateNameMismatch));
+        Assert.False(PowerwallClient.ValidateCertificate(o, impostor, SslPolicyErrors.RemoteCertificateChainErrors));
+        // A pin is exact: even a publicly valid certificate that isn't the pinned one is refused.
+        Assert.False(PowerwallClient.ValidateCertificate(o, impostor, SslPolicyErrors.None));
     }
 
     [Theory]
@@ -165,6 +213,52 @@ public class ConfigTests
     }
 
     [Fact]
+    public void Properties_reader_follows_java_escaping_rules()
+    {
+        using var dir = new TempDir();
+        var path = Path.Combine(dir.Path, "x.ini");
+        File.WriteAllText(path, string.Join("\n",
+            @"login-pass=pw\\x",                 // escaped backslash -> pw\x
+            @"unicode=caf\u00e9",                // \uXXXX
+            @"tabbed=a\tb",
+            @"key\=with\:seps=v",                // escaped separators inside the key
+            @"spaced   =   value with spaces  ",  // separator whitespace skipped, trailing kept (Java)
+            @"colon:value",
+            @"bare value",                        // whitespace separates key and value
+            @"multi=one,\",                      // continuation line
+            @"      two",
+            @"! bang comment",
+            @"# hash comment \",                 // comments never continue
+            @"after=comment"));
+
+        var d = IniImporter.ReadProperties(path);
+
+        Assert.Equal(@"pw\x", d["login-pass"]);
+        Assert.Equal("café", d["unicode"]);
+        Assert.Equal("a\tb", d["tabbed"]);
+        Assert.Equal("v", d["key=with:seps"]);
+        Assert.Equal("value with spaces  ", d["spaced"]);
+        Assert.Equal("value", d["colon"]);
+        Assert.Equal("value", d["bare"]);
+        Assert.Equal("one,two", d["multi"]);
+        Assert.Equal("comment", d["after"]);
+        Assert.Equal(9, d.Count);
+    }
+
+    [Fact]
+    public void Imported_password_keeps_java_value_other_fields_are_trimmed()
+    {
+        using var dir = new TempDir();
+        File.WriteAllText(Path.Combine(dir.Path, "pvoutput.ini"), "key=k \nsid=2610 ");
+        File.WriteAllText(Path.Combine(dir.Path, "powerwall.ini"), "url=https://gw/api/meters/aggregates \nlogin-pass=a\\\\b \npoll=60 ");
+        var o = IniImporter.Import(dir.Path, []);
+        Assert.Equal(@"a\b ", o.Powerwall.LoginPassword);
+        Assert.Equal("https://gw/api/meters/aggregates", o.Powerwall.Url);
+        Assert.Equal(60, o.Powerwall.PollSeconds);
+        Assert.Equal("k", o.PvOutput.ApiKey);
+    }
+
+    [Fact]
     public void Non_powerwall_format_and_rules_produce_notes()
     {
         using var dir = new TempDir();
@@ -202,9 +296,58 @@ public class ConfigTests
         var path = Path.Combine(AppContext.BaseDirectory, "pvoutput.sample.json");
         var o = JsonSerializer.Deserialize<ServiceOptions>(File.ReadAllText(path),
             new JsonSerializerOptions { PropertyNameCaseInsensitive = true, Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() } })!;
-        Assert.Empty(o.Validate());
+        // The only problem with the sample is the placeholder thumbprint: you can't install it without pinning.
+        Assert.Contains("pin-cert", Assert.Single(o.Validate()));
         Assert.Equal(5, o.Powerwall.Extended.Count);
+        Assert.False(o.Powerwall.AllowSelfSignedCertificate);
     }
+
+    [Theory]
+    [InlineData("https://pvoutput.org", true)]
+    [InlineData("http://pvoutput.org", false)]       // API key would travel in cleartext
+    [InlineData("http://127.0.0.1:18080", true)]     // loopback test rigs only
+    [InlineData("http://localhost:18080", true)]
+    [InlineData("ftp://pvoutput.org", false)]
+    [InlineData("pvoutput.org", false)]
+    public void Only_https_or_loopback_urls_are_secure(string url, bool ok) => Assert.Equal(ok, ServiceOptions.IsSecureUrl(url));
+
+    [Fact]
+    public void Plain_http_endpoints_are_rejected()
+    {
+        var o = Valid();
+        o.PvOutput.ServiceUrl = "http://pvoutput.org";
+        o.Powerwall.Url = "http://192.168.91.1/api/meters/aggregates";
+        o.Powerwall.LoginUrl = "http://192.168.91.1/api/login/Basic";
+        o.Powerwall.SocUrl = "http://192.168.91.1/api/system_status/soe";
+        var errors = o.Validate().ToList();
+        Assert.Equal(4, errors.Count);
+        Assert.All(errors, e => Assert.Contains("https://", e));
+    }
+
+    [Fact]
+    public void Login_url_is_optional_but_must_be_https_when_set()
+    {
+        var o = Valid();
+        o.Powerwall.LoginUrl = null;
+        Assert.Empty(o.Validate());
+    }
+
+    [Theory]
+    [InlineData("A1B2C3D4E5F60718293A4B5C6D7E8F9012345678", true)]
+    [InlineData("a1:b2:c3:d4:e5:f6:07:18:29:3a:4b:5c:6d:7e:8f:90:12:34:56:78", true)] // as copied from a browser
+    [InlineData("A1B2C3", false)]
+    public void Thumbprint_must_be_sha1(string thumb, bool ok)
+    {
+        var o = Valid();
+        o.Powerwall.CertificateThumbprint = thumb;
+        Assert.Equal(ok, !o.Validate().Any());
+    }
+
+    private static ServiceOptions Valid() => new()
+    {
+        PvOutput = { ApiKey = "k", SystemId = 1 },
+        Powerwall = { Url = "https://192.168.91.1/api/meters/aggregates", LoginUrl = "https://192.168.91.1/api/login/Basic" },
+    };
 
     [Theory]
     [InlineData("v7", 7)]

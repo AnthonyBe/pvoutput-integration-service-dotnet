@@ -24,7 +24,13 @@ public sealed class Slotting(int intervalMinutes, int pollSeconds, TimeOnly endT
     /// so it goes straight away (Java behaviour); otherwise we wait until the slot's window closes.
     /// </summary>
     public bool IsReady(DateTime slot, DateTime now) =>
-        now >= slot && (pollSeconds >= Interval.TotalSeconds || now >= slot + Interval / 2);
+        now >= slot && (pollSeconds >= Interval.TotalSeconds || now >= slot + WindowCloses);
+
+    /// <summary>
+    /// First moment after a slot when SlotFor maps readings to the next slot (whole-minute rule):
+    /// floor(interval / 2) + 1 minutes, e.g. 10:03:00 for the 10:00 slot of a 5-minute interval.
+    /// </summary>
+    public TimeSpan WindowCloses => TimeSpan.FromMinutes((int)Interval.TotalMinutes / 2 + 1);
 
     /// <summary>
     /// ini: endtime — nothing after this time of day is uploaded (Java: "Output stop at 1435 minutes").
