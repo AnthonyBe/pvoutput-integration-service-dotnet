@@ -31,7 +31,8 @@ jobs:
             if ($errs) { $errs | ForEach-Object { Write-Host "::error file=$($f.Name)::$_" }; $bad++ }
           }
           # New-Service on 5.1 must not be given PowerShell-7-only startup types.
-          if (Select-String -Path src/PvOutput.Service/install-service.ps1 -Pattern 'StartupType\s+AutomaticDelayedStart') { Write-Host '::error::AutomaticDelayedStart is PowerShell 7 only'; $bad++ }
+          # (code lines only: the script's own comment explains why it avoids this value)
+          if (Select-String -Path src/PvOutput.Service/install-service.ps1 -Pattern '^[^#]*-StartupType\s+AutomaticDelayedStart') { Write-Host '::error::AutomaticDelayedStart is PowerShell 7 only'; $bad++ }
           (Get-Command New-Service).Parameters['StartupType'].ParameterType.GetEnumNames() -join ', '
           exit $bad
 
