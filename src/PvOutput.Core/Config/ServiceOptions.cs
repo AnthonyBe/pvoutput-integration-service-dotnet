@@ -26,8 +26,17 @@ public sealed class ServiceOptions
             yield return $"PvOutput.EndTime '{PvOutput.EndTime}' is not a valid HH:mm time.";
         if (string.IsNullOrWhiteSpace(LogDirectory))
             yield return "LogDirectory is required.";
-        if (!Uri.TryCreate(Powerwall.Url, UriKind.Absolute, out _))
-            yield return "Powerwall.Url must be an absolute URL, e.g. https://192.168.91.1/api/meters/aggregates";
+        // Secrets only ever travel over HTTPS (plain http is allowed for localhost test rigs only).
+        if (!IsSecureUrl(PvOutput.ServiceUrl))
+            yield return $"PvOutput.ServiceUrl '{PvOutput.ServiceUrl}' must be an https:// URL so the API key is encrypted.";
+        if (!IsSecureUrl(Powerwall.Url))
+            yield return "Powerwall.Url must be an https:// URL, e.g. https://192.168.91.1/api/meters/aggregates";
+        if (!string.IsNullOrWhiteSpace(Powerwall.LoginUrl) && !IsSecureUrl(Powerwall.LoginUrl))
+            yield return "Powerwall.LoginUrl must be an https:// URL so the gateway password is encrypted.";
+        if (!string.IsNullOrWhiteSpace(Powerwall.SocUrl) && !IsSecureUrl(Powerwall.SocUrl))
+            yield return "Powerwall.SocUrl must be an https:// URL.";
+        if (!string.IsNullOrWhiteSpace(Powerwall.CertificateThumbprint) && NormalizeThumbprint(Powerwall.CertificateThumbprint).Length != 40)
+            yield return "Powerwall.CertificateThumbprint must be a SHA-1 thumbprint (40 hex characters). Run 'PVOutputService.exe pin-cert' to get it.";
         if (Powerwall.PollSeconds < 10)
             yield return "Powerwall.PollSeconds must be at least 10.";
         if (Powerwall.Direction is not (Direction.In or Direction.Out))
@@ -42,6 +51,13 @@ public sealed class ServiceOptions
         if (!string.IsNullOrEmpty(TimeZone) && !TimeZoneInfo.TryFindSystemTimeZoneById(TimeZone, out _))
             yield return $"TimeZone '{TimeZone}' is not a known time zone id.";
     }
+
+    public static bool IsSecureUrl(string? url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var u)
+        && (u.Scheme == Uri.UriSchemeHttps || (u.Scheme == Uri.UriSchemeHttp && u.IsLoopback));
+
+    public static string NormalizeThumbprint(string thumbprint) =>
+        new(thumbprint.Where(Uri.IsHexDigit).Select(char.ToUpperInvariant).ToArray());
 
     public TimeZoneInfo ResolveTimeZone() =>
         string.IsNullOrEmpty(TimeZone) ? TimeZoneInfo.Local : TimeZoneInfo.FindSystemTimeZoneById(TimeZone);
@@ -113,9 +129,17 @@ public sealed class PowerwallOptions
     /// <summary>ini: v7..v12 = meter.field, e.g. "v7": "battery.instant_power".</summary>
     public Dictionary<string, string> Extended { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>The gateway uses a self-signed certificate. When CertificateThumbprint is set only that cert is trusted.</summary>
-    public bool AllowSelfSignedCertificate { get; set; } = true;
+    /// <summary>
+    /// SHA-1 thumbprint of the gateway's (self-signed) certificate. When set, only that certificate is trusted.
+    /// `PVOutputService.exe pin-cert` and `import-ini` fill it in. This is the recommended setting.
+    /// </summary>
     public string? CertificateThumbprint { get; set; }
+
+    /// <summary>
+    /// Insecure opt-in: trust any certificate the gateway presents (what the Java build did). Off by default,
+    /// because anyone on the network could then impersonate the gateway and receive LoginPassword.
+    /// </summary>
+    public bool AllowSelfSignedCertificate { get; set; }
 
     /// <summary>File name prefix of the reading logs; PW + reader index 0 matches the Java build (PW0-...).</summary>
     public string LogFilePrefix { get; set; } = "PW0";

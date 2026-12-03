@@ -19,6 +19,8 @@ It's a drop-in replacement for the Java build's `format=powerwall` setup:
    .\PVOutputService.exe import-ini "C:\Program Files (x86)\PVOutput\conf"
    ```
    This writes `pvoutput.json`. It also copies the Java `logs\status.log` into your log directory, so statuses that were already sent aren't uploaded again.
+   It also connects to your gateway and **pins its certificate** (`Powerwall.CertificateThumbprint`), so the service
+   trusts only your gateway. If the gateway isn't reachable at that moment, run `.\PVOutputService.exe pin-cert` later.
 3. Check it, without uploading anything:
    ```powershell
    .\PVOutputService.exe test
@@ -30,7 +32,16 @@ It's a drop-in replacement for the Java build's `format=powerwall` setup:
    The script validates the config, restricts `pvoutput.json` to Administrators/SYSTEM (it holds secrets), installs an
    auto-start (delayed) service with restart-on-failure, and starts it.
 
-**To roll back:** run `.\uninstall-service.ps1`, then re-enable and start `PVOutputSvc`. The reading logs and `status.log` are shared, so nothing is lost.
+**To roll back:** the two services keep separate upload ledgers (`status.log`). Copy the .NET one back first,
+otherwise the Java service will re-upload everything the .NET service already sent:
+
+```powershell
+.\uninstall-service.ps1
+Copy-Item "D:\Applications\PVOutput\status.log" "C:\Program Files (x86)\PVOutput\logs\status.log"   # <LogDirectory>\status.log
+Set-Service PVOutputSvc -StartupType Automatic; Start-Service PVOutputSvc
+```
+
+The `PW0-*.log` reading files are shared and use the same format, so no readings are lost.
 
 ## Configuration (`pvoutput.json`)
 
@@ -61,8 +72,9 @@ See [`pvoutput.sample.json`](src/PvOutput.Service/pvoutput.sample.json).
 | `Powerwall.PowerField` / `VoltageField` | `power` / `voltage` | `instant_power` / none | |
 | `Powerwall.SocUrl` / `SocParameter` | `soc-url` / `soc-parameter` | | Battery % to one of `v7`–`v12` |
 | `Powerwall.Extended` | `v7`…`v12` | | `{ "v7": "battery.instant_power", … }`; meters: site, battery, load, solar, busway, frequency |
-| `Powerwall.AllowSelfSignedCertificate` | | `true` | The gateway cert is self-signed |
-| `Powerwall.CertificateThumbprint` | | none | Optional: trust only this gateway certificate |
+| `Powerwall.CertificateThumbprint` | | none | Pins the gateway's self-signed certificate; set by `import-ini` / `pin-cert` |
+| `Powerwall.AllowSelfSignedCertificate` | | `false` | Insecure: trust *any* certificate (what the Java build did) |
+| `Logging.LogLevel.Default` | | `Information` | Use `Debug` for gateway request tracing; applies to the console and log file |
 
 ## Commands
 
@@ -70,12 +82,24 @@ See [`pvoutput.sample.json`](src/PvOutput.Service/pvoutput.sample.json).
 PVOutputService.exe                      run (as the service, or in a console window for testing)
 PVOutputService.exe validate             check pvoutput.json and exit
 PVOutputService.exe test                 one gateway read + PVOutput credentials check, uploads nothing
-PVOutputService.exe import-ini <dir>     convert the Java conf\pvoutput.ini + powerwall.ini
+PVOutputService.exe import-ini <dir>     convert the Java conf\pvoutput.ini + powerwall.ini (and pin the gateway cert)
+PVOutputService.exe pin-cert             show the gateway certificate thumbprint for Powerwall.CertificateThumbprint
 ```
+
+## Gateway certificate
+
+The Powerwall gateway uses a self-signed certificate, so it can't be validated the normal way. The Java build
+accepted any certificate, which would let anything on your network impersonate the gateway and receive the gateway
+password. This service **pins** the certificate instead: it trusts the one certificate whose SHA-1 thumbprint is in
+`Powerwall.CertificateThumbprint`, and nothing else.
+
+If the gateway is reset or replaced, its certificate changes and polls fail with a message telling you to run
+`PVOutputService.exe pin-cert` again. Update the thumbprint and restart the service. `AllowSelfSignedCertificate: true`
+restores the Java behaviour, but it is not recommended.
 
 ## Logs
 
-- `<LogDirectory>\service-logs\pvoutput-yyyy-MM-dd.log`: the service log, kept for 30 days. Every upload is logged as `>>>`, PVOutput's reply as `<<<`.
+- `<LogDirectory>\service-logs\pvoutput-yyyy-MM-dd.log`: the service log, kept for 30 days. Every upload is logged as `>>>`, PVOutput's reply as `<<<`. Verbosity follows `Logging.LogLevel`.
 - Windows Event Log (Application, source `PVOutputService`): warnings and errors only.
 - `<LogDirectory>\PW0-yyyy-MM-dd.log`: one line per gateway reading (same format as the Java build).
 

@@ -26,7 +26,10 @@ public sealed class SentLog
                 kept.Add(line);
         }
         // Prune old entries so the file doesn't grow forever (the Java file reached 4,600+ lines).
-        File.WriteAllLines(path, kept);
+        // Write a temp file beside it and swap it in, so a crash mid-write can't lose the ledger.
+        var temp = path + ".tmp";
+        File.WriteAllLines(temp, kept);
+        File.Move(temp, path, overwrite: true);
     }
 
     public int Count { get { lock (_gate) return _sent.Count; } }
@@ -37,9 +40,11 @@ public sealed class SentLog
     {
         lock (_gate)
         {
-            if (!_sent.Add(slot)) return;
+            if (_sent.Contains(slot)) return;
+            // Persist first: if the write fails the slot isn't marked, so the next MarkSent retries it.
             Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(_path))!);
             File.AppendAllText(_path, slot.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture) + ",0,1" + Environment.NewLine);
+            _sent.Add(slot);
         }
     }
 }

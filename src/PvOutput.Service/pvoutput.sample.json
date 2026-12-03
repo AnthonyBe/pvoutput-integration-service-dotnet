@@ -35,8 +35,14 @@
       "v10": "site.instant_power",
       "v12": "solar.instant_power"
     },
-    "AllowSelfSignedCertificate": true,
-    "CertificateThumbprint": null,
+    "CertificateThumbprint": "RUN-PVOutputService.exe-pin-cert-AND-PASTE-THUMBPRINT-HERE",
+    "AllowSelfSignedCertificate": false,
     "LogFilePrefix": "PW0"
+  },
+  "Logging": {
+    "LogLevel": {
+      "Default": "Information",
+      "Microsoft": "Warning"
+    }
   }
 }

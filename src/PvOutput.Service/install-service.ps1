@@ -34,13 +34,18 @@ if ($StopJavaService -and (Get-Service PVOutputSvc -ErrorAction SilentlyContinue
 if (Get-Service $ServiceName -ErrorAction SilentlyContinue) {
     Write-Host "Service $ServiceName already exists; updating binary path."
     Stop-Service $ServiceName -ErrorAction SilentlyContinue
-    sc.exe config $ServiceName binPath= "`"$exe`"" start= delayed-auto | Out-Null
+    sc.exe config $ServiceName binPath= "`"$exe`"" | Out-Null
 } else {
+    # -StartupType AutomaticDelayedStart only exists in PowerShell 7; Windows PowerShell 5.1 (the default
+    # powershell.exe) rejects it. Create as Automatic, then switch to delayed start with sc.exe below.
     New-Service -Name $ServiceName -BinaryPathName "`"$exe`"" -DisplayName 'PVOutput Integration Service (.NET)' `
-        -Description 'Uploads Tesla Powerwall data to pvoutput.org' -StartupType AutomaticDelayedStart | Out-Null
+        -Description 'Uploads Tesla Powerwall data to pvoutput.org' -StartupType Automatic | Out-Null
 }
+sc.exe config $ServiceName start= delayed-auto | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "sc.exe could not set delayed start for $ServiceName (exit $LASTEXITCODE)." }
 # Restart automatically after a crash: 1 min, 1 min, 5 min; reset the count after a day.
 sc.exe failure $ServiceName reset= 86400 actions= restart/60000/restart/60000/restart/300000 | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "sc.exe could not set the restart-on-failure policy (exit $LASTEXITCODE)." }
 
 Start-Service $ServiceName
 Get-Service $ServiceName | Format-Table Name, Status, StartType

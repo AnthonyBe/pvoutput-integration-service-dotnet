@@ -14,6 +14,7 @@
 
 | Behaviour | Detail |
 |---|---|
+| Certificate | Java accepted **any** gateway certificate. The port pins one thumbprint instead (see README). |
 | Login | `POST login-url` with JSON `{"username": login-user or "customer", "password": login-pass, ["email": login-email,] "force_sm_off": false}`. Success = an `AuthCookie` cookie. A 401/403 on a read clears the session. |
 | Meter | `direction=in` → `load`, `out` → `solar` |
 | Power | `(int)` of `meter[power or "instant_power"]`. Java `intValue()` truncates toward zero. |

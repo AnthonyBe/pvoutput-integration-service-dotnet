@@ -13,11 +13,20 @@ using PvOutput.Service;
 //   PVOutputService.exe import-ini <conf dir> [out.json]   convert the Java pvoutput.ini + powerwall.ini
 //   PVOutputService.exe validate                 check the config and exit
 //   PVOutputService.exe test                     one gateway read + PVOutput getsystem check, uploads nothing
-var configPath = ArgValue(args, "--config") ?? Environment.GetEnvironmentVariable("PVOUTPUT_CONFIG")
-                 ?? Path.Combine(AppContext.BaseDirectory, "pvoutput.json");
+//   PVOutputService.exe pin-cert                 show the gateway certificate's thumbprint for Powerwall.CertificateThumbprint
+// Relative --config paths are relative to the current directory (not the exe folder, which the host uses as content root).
+var configPath = Path.GetFullPath(ArgValue(args, "--config") ?? Environment.GetEnvironmentVariable("PVOUTPUT_CONFIG")
+                 ?? Path.Combine(AppContext.BaseDirectory, "pvoutput.json"));
 var command = args.FirstOrDefault(a => !a.StartsWith("--") && a != ArgValue(args, "--config"))?.ToLowerInvariant();
 
-if (command == "import-ini") return ImportIni(args, configPath);
+if (command == "import-ini") return await ImportIniAsync(args, configPath);
+if (command == "pin-cert") return await PinCertAsync(configPath);
+if (!File.Exists(configPath))
+{
+    Console.Error.WriteLine($"Config file not found: {configPath}");
+    Console.Error.WriteLine("Create it with 'PVOutputService.exe import-ini \"C:\\Program Files (x86)\\PVOutput\\conf\"' or copy pvoutput.sample.json.");
+    return 2;
+}
 
 var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { Args = [], ContentRootPath = AppContext.BaseDirectory });
 builder.Configuration.Sources.Clear();
@@ -77,7 +86,23 @@ static void AddWindowsEventLog(ILoggingBuilder logging) =>
 
 static string? ArgValue(string[] a, string name) { var i = Array.IndexOf(a, name); return i >= 0 && i + 1 < a.Length ? a[i + 1] : null; }
 
-static int ImportIni(string[] args, string defaultOut)
+static async Task<int> PinCertAsync(string configPath)
+{
+    if (!File.Exists(configPath)) { Console.Error.WriteLine($"{configPath} not found."); return 1; }
+    var url = JsonDocument.Parse(File.ReadAllText(configPath)).RootElement.GetProperty("Powerwall").GetProperty("Url").GetString();
+    if (url is null) { Console.Error.WriteLine("Powerwall.Url is not set."); return 1; }
+    try
+    {
+        var (thumb, subject, notAfter) = await PowerwallClient.ReadGatewayCertificateAsync(url, CancellationToken.None);
+        Console.WriteLine($"Gateway {new Uri(url).Host} presents: {subject} (expires {notAfter:yyyy-MM-dd})");
+        Console.WriteLine("Check this is your gateway, then set in pvoutput.json:");
+        Console.WriteLine($"  \"CertificateThumbprint\": \"{thumb}\"");
+        return 0;
+    }
+    catch (Exception e) { Console.Error.WriteLine($"Could not read the certificate from {url}: {e.Message}"); return 1; }
+}
+
+static async Task<int> ImportIniAsync(string[] args, string defaultOut)
 {
     var rest = args.SkipWhile(a => !a.Equals("import-ini", StringComparison.OrdinalIgnoreCase)).Skip(1).ToArray();
     if (rest.Length == 0) { Console.Error.WriteLine("Usage: PVOutputService.exe import-ini \"C:\\Program Files (x86)\\PVOutput\\conf\" [pvoutput.json]"); return 1; }
@@ -86,6 +111,19 @@ static int ImportIni(string[] args, string defaultOut)
 
     var notes = new List<string>();
     var options = IniImporter.Import(rest[0], notes);
+
+    // Pin the gateway's self-signed certificate now, while we're on the LAN with it, so the service
+    // trusts exactly this gateway instead of any certificate (the Java build trusted any).
+    try
+    {
+        var (thumb, subject, _) = await PowerwallClient.ReadGatewayCertificateAsync(options.Powerwall.Url, CancellationToken.None);
+        options.Powerwall.CertificateThumbprint = thumb;
+        notes.Add($"Pinned gateway certificate {thumb} ({subject}).");
+    }
+    catch (Exception e)
+    {
+        notes.Add($"Could not reach the gateway to pin its certificate ({e.Message}). Run 'PVOutputService.exe pin-cert' later.");
+    }
     var json = JsonSerializer.Serialize(options, new JsonSerializerOptions
     {
         WriteIndented = true,

@@ -48,7 +48,9 @@ public sealed class RollingFileLoggerProvider(string directory, int keepDays) : 
     private sealed class Logger(RollingFileLoggerProvider owner, string category) : ILogger
     {
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
-        public bool IsEnabled(LogLevel level) => level >= LogLevel.Information;
+        // Level filtering is left to the logging framework, so the "Logging:LogLevel" settings in
+        // pvoutput.json apply to this file sink exactly as they do to the console (default: Information).
+        public bool IsEnabled(LogLevel level) => level != LogLevel.None;
         public void Log<TState>(LogLevel level, EventId id, TState state, Exception? ex, Func<TState, Exception?, string> formatter)
         {
             if (IsEnabled(level)) owner.Write(level, category, formatter(state, ex), ex);
