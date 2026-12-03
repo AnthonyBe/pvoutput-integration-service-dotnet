@@ -60,9 +60,18 @@ jobs:
           name: PVOutputService-win-x64
           path: ${{ env.ZIP }}
 
-      - name: Release
+      # Works whether the release was created first on GitHub (Releases → Draft a new release, which creates
+      # the tag and triggers this run) or only the tag was pushed.
+      - name: Attach to release
         if: github.ref_type == 'tag'
-        uses: softprops/action-gh-release@v2
-        with:
-          files: ${{ env.ZIP }}
-          generate_release_notes: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --repo $env:GITHUB_REPOSITORY --verify-tag --generate-notes
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          gh release upload $tag $env:ZIP --repo $env:GITHUB_REPOSITORY --clobber

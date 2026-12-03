@@ -116,7 +116,11 @@ dotnet test
 dotnet publish src/PvOutput.Service -c Release -r win-x64 -o publish
 ```
 
-GitHub Actions builds and tests every push. Pushing a `v*` tag attaches the zipped exe to a GitHub release.
+GitHub Actions builds and tests every push and pull request.
+
+To release: merge into `main`, then on GitHub go to **Releases → Draft a new release**, create tag `vX.Y.Z` with
+target **`main`**, and publish. The tag triggers a build that attaches `PVOutputService-vX.Y.Z-win-x64.zip` to the
+release. Pushing a `v*` tag from the command line works too and creates the release if it doesn't exist yet.
 
 ## Licence
 
