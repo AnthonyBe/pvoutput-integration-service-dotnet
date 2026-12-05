@@ -4,6 +4,8 @@ A Windows service that reads a **Tesla Powerwall** gateway and uploads live data
 It's a .NET 10 port of the Java [PVOutput Integration Service](https://bitbucket.org/pvoutput/pvoutput-integration-service).
 It ships as one self-contained `PVOutputService.exe`, so you don't need Java or a .NET runtime.
 
+<a href="https://www.buymeacoffee.com/AnthonyBe" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/default-orange.png" alt="Buy Me A Coffee" height="28" width="119">
+
 It's a drop-in replacement for the Java build's `format=powerwall` setup:
 
 - **Same uploads, byte for byte.** Checked against 4,218 statuses the Java service actually sent.
